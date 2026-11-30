@@ -48,13 +48,14 @@ def _post_chat(url: str, model: str, prompt: str, max_tokens: int) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def probe_server(url: str, model: str, stop_prefix: str) -> int:
-    # 1) Normal request must finish cleanly without repetition stop_reason
+def probe_server(url: str, model: str) -> int:
+    # 1) Normal request must finish cleanly without repetition finish/stop reason
     normal = _post_chat(url, model, "Reply with the single word: OK", max_tokens=32)
     ch0 = normal["choices"][0]
+    fr0 = ch0.get("finish_reason")
     sr0 = ch0.get("stop_reason")
-    print(f"[normal] finish_reason={ch0.get('finish_reason')!r} stop_reason={sr0!r}")
-    if isinstance(sr0, str) and sr0.startswith(stop_prefix):
+    print(f"[normal] finish_reason={fr0!r} stop_reason={sr0!r}")
+    if fr0 == "repetition" or sr0 == "repetition_detected":
         print("FAIL: normal request unexpectedly intercepted!", file=sys.stderr)
         return 1
 
@@ -69,9 +70,9 @@ def probe_server(url: str, model: str, stop_prefix: str) -> int:
     sr1 = ch1.get("stop_reason")
     ctok = (looped.get("usage") or {}).get("completion_tokens")
     print(f"[loop]   finish_reason={fr1!r} stop_reason={sr1!r} completion_tokens={ctok}")
-    if fr1 != "stop" or not (isinstance(sr1, str) and sr1.startswith(stop_prefix)):
+    if fr1 != "repetition" or sr1 != "repetition_detected":
         print(
-            f"FAIL: expected finish_reason='stop' and stop_reason starting with {stop_prefix!r}; "
+            "FAIL: expected finish_reason='repetition' and stop_reason='repetition_detected'; "
             "verify server was started with REP_MONITOR_MODE=intercept.",
             file=sys.stderr,
         )
@@ -86,7 +87,6 @@ def main() -> int:
     ap.add_argument("--check-plugin", action="store_true", help="Verify vllm.general_plugins entry-point discovery")
     ap.add_argument("--url", help="Base URL of running vLLM OpenAI server (e.g. http://127.0.0.1:8000)")
     ap.add_argument("--model", help="Served model name for /v1/chat/completions")
-    ap.add_argument("--stop-prefix", default="repetition_monitor: ", help="Expected REP_MONITOR_STOP_PREFIX")
     args = ap.parse_args()
 
     rc = 0
@@ -95,7 +95,7 @@ def main() -> int:
     if args.url:
         if not args.model:
             ap.error("--model is required when --url is set")
-        rc |= probe_server(args.url, args.model, args.stop_prefix)
+        rc |= probe_server(args.url, args.model)
     if not args.check_plugin and not args.url:
         ap.print_help()
         return 2

@@ -10,7 +10,8 @@ from .detector.stream import DEFAULT_CONFIG_PATH, load_config
 
 MODES = ("off", "intercept")
 TOOL_CALL_MODES = ("exclude", "off")
-DEFAULT_STOP_PREFIX = "repetition_monitor: "
+FINISH_REASON = "repetition"
+STOP_REASON = "repetition_detected"
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,6 @@ class MonitorConfig:
     think_end: Any = "auto"                  # "auto" | None | int
     config: Any = DEFAULT_CONFIG_PATH        # path or dict
     tokenizer: Optional[str] = None          # optional explicit tokenizer / model dir / .npz override
-    stop_prefix: str = DEFAULT_STOP_PREFIX
 
     @property
     def enabled(self) -> bool:
@@ -69,5 +69,4 @@ def load_env_config(env: Optional[Mapping[str, str]] = None) -> MonitorConfig:
 
     raw_tok = (src.get("REP_MONITOR_TOKENIZER", "") or "").strip()
     tokenizer = os.path.expanduser(raw_tok) if raw_tok else None
-    stop_prefix = src.get("REP_MONITOR_STOP_PREFIX") or DEFAULT_STOP_PREFIX
-    return MonitorConfig(mode=mode, tool_call=tool_call, think_end=think_end, config=cfg_path, tokenizer=tokenizer, stop_prefix=stop_prefix)
+    return MonitorConfig(mode=mode, tool_call=tool_call, think_end=think_end, config=cfg_path, tokenizer=tokenizer)

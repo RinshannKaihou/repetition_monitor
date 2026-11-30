@@ -10,9 +10,11 @@ import pytest
 
 from repetition_monitor import (
     DEFAULT_CONFIG_PATH,
+    FINISH_REASON,
     MonitorConfig,
     MonitorService,
     RepDetector,
+    STOP_REASON,
     load_env_config,
 )
 
@@ -49,14 +51,12 @@ def test_env_config_validation(tmp_path):
             "REP_MONITOR_MODE": "intercept",
             "REP_MONITOR_TOOL_CALL": "off",
             "REP_MONITOR_THINK_END": "none",
-            "REP_MONITOR_STOP_PREFIX": "custom_stop: ",
         }
     )
     assert cfg.enabled
     assert cfg.mode == "intercept"
     assert cfg.tool_spans_arg is None
     assert cfg.think_end is None
-    assert cfg.stop_prefix == "custom_stop: "
     assert cfg.config == DEFAULT_CONFIG_PATH
     assert load_env_config({"REP_MONITOR_MODE": "intercept", "REP_MONITOR_CONFIG": "m4_2"}).config == DEFAULT_CONFIG_PATH
     assert load_env_config({"REP_MONITOR_MODE": "intercept", "REP_MONITOR_CONFIG": str(custom_cfg)}).config == str(custom_cfg)
@@ -92,13 +92,14 @@ def test_sync_service_intercept_and_logging(caplog):
         stop = svc.feed("r1", step)
         if stop is not None:
             break
-    svc.finish("r1", "stop")
+    svc.finish("r1", FINISH_REASON)
     svc.close()
 
-    assert stop == svc.cfg.stop_prefix + expected.reason
+    assert stop == STOP_REASON
     assert expected.fired_at <= seen < expected.fired_at + 3
     assert svc.counters["intercepts"] == 1
     assert f"intercept repetition alert: request_id=r1 fired_at={expected.fired_at}" in caplog.text
+    assert f"reason={expected.reason}" in caplog.text
 
 
 def test_tail_partial_block_and_fail_open_isolation(caplog):
@@ -135,15 +136,15 @@ def test_tail_partial_block_and_fail_open_isolation(caplog):
         if stop_ok is not None:
             break
     svc.finish("r_err", "length")
-    svc.finish("r_ok", "stop")
+    svc.finish("r_ok", FINISH_REASON)
     svc.close()
 
-    assert stop_ok is not None
+    assert stop_ok == STOP_REASON
     assert svc.counters["errors"] == 1
     assert "fail-open error in feed for request r_err: RuntimeError: boom" in caplog.text
 
 
-def test_service_intercepts_m4_2_cross_tool_reflection_circling():
+def test_service_intercepts_m4_2_cross_tool_reflection_circling(caplog):
     vocab = {f"Ġw{i}": i for i in range(280)}
     vocab["wait"] = 280
     vocab["."] = 281
@@ -160,6 +161,7 @@ def test_service_intercepts_m4_2_cross_tool_reflection_circling():
     lead16 = [280, *range(15), 281]
     seq = [t for i in range(240) for t in (*lead16, 283, 20 + (i % 250), 284)]
 
+    caplog.set_level(logging.WARNING, logger="repetition_monitor")
     svc = MonitorService(MonitorConfig(mode="intercept"), Tok())
     svc.register("r_circling")
     stop = None
@@ -170,8 +172,9 @@ def test_service_intercepts_m4_2_cross_tool_reflection_circling():
         stop = svc.feed("r_circling", step)
         if stop is not None:
             break
-    svc.finish("r_circling", "stop" if stop else "length")
+    svc.finish("r_circling", FINISH_REASON if stop else "length")
     svc.close()
 
-    assert stop is not None and stop.startswith(svc.cfg.stop_prefix + "sdup_N16")
+    assert stop == STOP_REASON
+    assert "reason=sdup_N16" in caplog.text
     assert seen < len(seq)

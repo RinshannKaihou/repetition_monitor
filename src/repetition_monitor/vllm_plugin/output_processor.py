@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from functools import wraps
+from inspect import unwrap
 import logging
 from typing import Any, Callable, Dict, Optional, Set
 
-from ..config import MonitorConfig, load_env_config
+from ..config import FINISH_REASON, MonitorConfig, STOP_REASON, load_env_config
 from ..serving.service import MonitorService
 from .patcher import wrap_class_method
 
 log = logging.getLogger("repetition_monitor")
 _CTX_ATTR = "_rep_monitor_ctx"
+_INTERCEPT_STOP = type("_InterceptStop", (str,), {})(STOP_REASON)
 
 
 class _ProcessorContext:
@@ -43,7 +45,7 @@ class _DetokenizerHookProxy:
             return orig_stop
         if can_intercept and rep_stop is not None:
             ctx.intercepted_in_step.add(self._req_id)
-            return rep_stop
+            return _INTERCEPT_STOP
         return None
 
     def __getattr__(self, name: str) -> Any:
@@ -53,12 +55,37 @@ class _DetokenizerHookProxy:
         setattr(self._inner, name, value)
 
 
+def _wrap_completion(orig_fn: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(orig_fn)
+    def _wrapped(self: Any, token_ids: Any, finish_reason: Any, stop_reason: Any, *args: Any, **kwargs: Any) -> Any:
+        out = orig_fn(self, token_ids, finish_reason, stop_reason, *args, **kwargs)
+        if stop_reason is _INTERCEPT_STOP:
+            out.finish_reason = FINISH_REASON
+            out.stop_reason = STOP_REASON
+        return out
+
+    return _wrapped
+
+
+def _wrap_finished_stats(orig_fn: Callable[..., Any], rep_reason: Any) -> Callable[..., Any]:
+    @wraps(orig_fn)
+    def _wrapped(self: Any, req_state: Any, finish_reason: Any, *args: Any, **kwargs: Any) -> Any:
+        ctx: Optional[_ProcessorContext] = getattr(self, _CTX_ATTR, None)
+        if ctx is not None and req_state.request_id in ctx.intercepted_in_step:
+            finish_reason = rep_reason
+        return orig_fn(self, req_state, finish_reason, *args, **kwargs)
+
+    return _wrapped
+
+
 def _attach_request(processor: Any, ctx: _ProcessorContext, rid: str) -> None:
     req_states = getattr(processor, "request_states", None)
     req_state = req_states.get(rid) if isinstance(req_states, dict) else None
     detok = getattr(req_state, "detokenizer", None) if req_state is not None else None
     if detok is None or isinstance(detok, _DetokenizerHookProxy):
         return
+    if hasattr(type(req_state), "_new_completion_output"):
+        wrap_class_method(type(req_state), "_new_completion_output", _wrap_completion)
     req_state.detokenizer = _DetokenizerHookProxy(detok, ctx, rid)
     ctx.service.register(rid)
     ctx.tracked.add(rid)
@@ -124,17 +151,16 @@ def _make_process_outputs_wrapper(orig_process_outputs: Callable[..., Any]) -> C
         ctx.intercepted_in_step.clear()
         try:
             result = orig_process_outputs(self, engine_core_outputs, *args, **kwargs)
+            if batch_tracked:
+                req_states = getattr(self, "request_states", {})
+                for rid in batch_tracked:
+                    if rid not in req_states and rid in ctx.tracked:
+                        ctx.tracked.discard(rid)
+                        reason_str = FINISH_REASON if rid in ctx.intercepted_in_step else str(core_finished.get(rid, "stop"))
+                        ctx.service.finish(rid, reason_str)
         finally:
             ctx.core_finished = set()
-
-        if batch_tracked:
-            req_states = getattr(self, "request_states", {})
-            for rid in batch_tracked:
-                if rid not in req_states and rid in ctx.tracked:
-                    ctx.tracked.discard(rid)
-                    reason_str = "stop" if (rid in ctx.intercepted_in_step or rid not in core_finished) else str(core_finished[rid])
-                    ctx.service.finish(rid, reason_str)
-        ctx.intercepted_in_step.clear()
+            ctx.intercepted_in_step.clear()
         return result
 
     return _wrapped_process_outputs
@@ -177,6 +203,10 @@ def install_on_class(output_processor_cls: Any, config: Optional[MonitorConfig] 
         return False
     wrap_class_method(output_processor_cls, "add_request", _make_add_request_wrapper)
     wrap_class_method(output_processor_cls, "process_outputs", _make_process_outputs_wrapper)
+    ns = getattr(unwrap(output_processor_cls.process_outputs), "__globals__", {})
+    rep_reason = getattr(ns.get("FinishReason"), "REPETITION", None)
+    if rep_reason is not None and hasattr(output_processor_cls, "_update_stats_from_finished"):
+        wrap_class_method(output_processor_cls, "_update_stats_from_finished", lambda fn: _wrap_finished_stats(fn, rep_reason))
     if hasattr(output_processor_cls, "abort_requests"):
         wrap_class_method(output_processor_cls, "abort_requests", _make_abort_requests_wrapper)
     if hasattr(output_processor_cls, "propagate_error"):

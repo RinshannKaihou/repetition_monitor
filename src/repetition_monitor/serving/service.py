@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..config import MonitorConfig
+from ..config import MonitorConfig, STOP_REASON
 from ..detector.core import BLOCK
 from ..detector.stream import RepDetector, State
 from ..vocab.tables import VocabBundle
@@ -81,7 +81,7 @@ class MonitorService:
         if not can_intercept:
             return None
         self.counters["intercepts"] += 1
-        return self.cfg.stop_prefix + res.reason
+        return STOP_REASON
 
     def finish(self, rid: str, finish_reason: str) -> None:
         buf, st = self.pending.pop(rid, None), self.states.pop(rid, None)
